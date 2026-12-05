@@ -1,0 +1,69 @@
+name: Assemble SaaS web previews
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    if: github.head_ref == 'isolate-pwa-cache' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test pinned previews and assemble static output
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir source preview
+          while read -r app sha; do
+            mkdir -p "source/$app" "preview/$app"
+            curl --fail --silent --show-error --location --retry 2 "https://codeload.github.com/marksheininwork-netizen/$app/tar.gz/$sha" |
+              tar -xz -C "source/$app" --strip-components=1
+            (
+              cd "source/$app"
+              node --test
+              cp index.html style.css app.js core.mjs manifest.webmanifest sw.js privacy.html support.html "../../preview/$app/"
+              cp -r assets "../../preview/$app/assets"
+            )
+          done <<'REVISIONS'
+          invoicechaser 7738942506dbd30b7dd1807a1a990167dfa2fd07
+          quotepilot d1ba6c48db7069a7cb6140781e76e784193a92cd
+          leadrescue d22f5b168e4f4e9ea2de84bd28c308a0360507d3
+          REVISIONS
+          python - <<'PY'
+          import functools
+          import http.server
+          import json
+          import threading
+          import urllib.request
+
+          handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory="preview")
+          with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+              threading.Thread(target=server.serve_forever, daemon=True).start()
+              for app in ["invoicechaser", "quotepilot", "leadrescue"]:
+                  base = f"http://127.0.0.1:{server.server_port}/{app}/"
+                  def fetch(path):
+                      with urllib.request.urlopen(base + path, timeout=5) as response:
+                          assert response.status == 200
+                          return response.read()
+                  assert b"manifest.webmanifest" in fetch("")
+                  manifest = json.loads(fetch("manifest.webmanifest"))
+                  assert manifest["scope"] == manifest["start_url"] == "./"
+                  for icon in manifest["icons"]:
+                      assert fetch(icon["src"]).startswith(b"\x89PNG\r\n\x1a\n")
+                  for pathname in ["style.css", "sw.js", "app.js", "core.mjs", "privacy.html", "support.html"]:
+                      assert fetch(pathname)
+                  print("Passed HTTP smoke checks:", app)
+          PY
+          printf '%s\n' 'Static previews only. Serve this folder over HTTPS, or use a local HTTP server for development. Open /invoicechaser/, /quotepilot/, or /leadrescue/. No native binaries or production changes. Data is browser-local.' > preview/README.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SaaS-PWA-web-previews
+          path: preview/
+          if-no-files-found: error
+          retention-days: 7
